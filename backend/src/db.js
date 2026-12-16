@@ -114,17 +114,21 @@ async function syncCollection(
   previous,
   phase = 'all'
 ) {
- const table = tables[key];
-const oldItems = previous?.[key] || [];
-const newItems = snapshot[key] || [];
+  const table = tables[key];
+  const oldItems = previous?.[key] || [];
+  const newItems = snapshot[key] || [];
 
-for (const item of newItems) {
-  if (!item.id) {
-    item.id = id();
+  for (const item of newItems) {
+    if (!item.id) {
+      item.id = id();
+    }
+
+    if (key === 'evalRuns') {
+      console.log('EVAL RUN ID CHECK:', item.id, item.ranAt);
+    }
   }
-}
 
-const newIds = new Set(newItems.map((item) => item.id));
+  const newIds = new Set(newItems.map((item) => item.id));
   const oldMap = new Map(oldItems.map((item) => [item.id, item]));
 
   if (phase === 'all' || phase === 'delete') {
@@ -149,6 +153,10 @@ const newIds = new Set(newItems.map((item) => item.id));
         JSON.stringify(oldItem) === JSON.stringify(item)
       ) {
         continue;
+      }
+
+      if (!item.id) {
+        throw new Error(`Missing ID before database insert: ${key}`);
       }
 
       const createdAt = timestamp(item);
@@ -186,6 +194,7 @@ const newIds = new Set(newItems.map((item) => item.id));
     }
   }
 }
+
 
 async function writeToDatabase(snapshot) {
   const client = await pool.connect();
