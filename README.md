@@ -55,8 +55,8 @@ Next.js Dashboard (Vercel)
 **1. Clone the repository**
 
 ```bash
-git clone <YOUR_GITHUB_REPOSITORY_URL>
-cd edunova
+git clone https://github.com/Chandrashekhar44/edunova-ai-sales-agent.git
+cd edunova-ai-sales-agent
 ```
 
 **2. Start the backend**
