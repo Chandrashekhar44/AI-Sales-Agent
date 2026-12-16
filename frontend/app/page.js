@@ -46,7 +46,7 @@ export default function Dashboard() {
       <div>
         <Err e={err} />
         <p className="text-stone-500">
-          Loading… (check whether the backend is running at NEXT_PUBLIC_API_URL)
+          Loading… 
         </p>
       </div>
     );
@@ -70,7 +70,7 @@ export default function Dashboard() {
             Sales performance
           </h1>
           <p className="text-sm text-stone-500">
-            Live from agent conversations · engine: {cfg?.mode || a.mode || 'Unknown'}
+            Live from agent conversations 
           </p>
         </div>
 
