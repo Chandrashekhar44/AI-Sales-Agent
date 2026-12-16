@@ -107,16 +107,26 @@ async function init() {
   console.log('PostgreSQL connected and data loaded');
 }
 
+async function syncCollection(
+  client,
+  key,
+  snapshot,
+  previous,
+  phase = 'all'
+) {
+ const table = tables[key];
+const oldItems = previous?.[key] || [];
+const newItems = snapshot[key] || [];
 
-async function syncCollection(client, key, snapshot, previous, phase = 'all') {
-  const table = tables[key];
-  const oldItems = previous?.[key] || [];
-  const newItems = snapshot[key] || [];
+for (const item of newItems) {
+  if (!item.id) {
+    item.id = id();
+  }
+}
 
-  const newIds = new Set(newItems.map((item) => item.id));
+const newIds = new Set(newItems.map((item) => item.id));
   const oldMap = new Map(oldItems.map((item) => [item.id, item]));
 
-  // Delete records first when requested.
   if (phase === 'all' || phase === 'delete') {
     const removedIds = oldItems
       .filter((item) => !newIds.has(item.id))
@@ -130,12 +140,14 @@ async function syncCollection(client, key, snapshot, previous, phase = 'all') {
     }
   }
 
-  // Insert or update records when requested.
   if (phase === 'all' || phase === 'upsert') {
     for (const item of newItems) {
       const oldItem = oldMap.get(item.id);
 
-      if (oldItem && JSON.stringify(oldItem) === JSON.stringify(item)) {
+      if (
+        oldItem &&
+        JSON.stringify(oldItem) === JSON.stringify(item)
+      ) {
         continue;
       }
 
@@ -182,65 +194,50 @@ async function writeToDatabase(snapshot) {
   try {
     await client.query('BEGIN');
 
-    // 1. Delete child records before deleting their parent leads.
     for (const key of childTables) {
-      await syncCollection(client, key, snapshot, previous, 'delete');
-    }
-
-    // 2. Delete removed leads.
-    await syncCollection(client, 'leads', snapshot, previous, 'delete');
-
-    // 3. Insert/update leads before inserting their child records.
-    await syncCollection(client, 'leads', snapshot, previous, 'upsert');
-
-    // 4. Insert/update messages, events and callbacks.
-    for (const key of childTables) {
-      await syncCollection(client, key, snapshot, previous, 'upsert');
-    }
-
-    // 5. Synchronize independent tables.
-    for (const key of simpleTables) {
-      await syncCollection(client, key, snapshot, previous);
-    }
-
-    // 6. Persist settings only when changed.
-    if (
-      JSON.stringify(snapshot.settings) !==
-      JSON.stringify(previous.settings)
-    ) {
-      await client.query(
-        `INSERT INTO app_settings (id, data)
-         VALUES (1, $1::jsonb)
-         ON CONFLICT (id)
-         DO UPDATE SET data = EXCLUDED.data`,
-        [JSON.stringify(snapshot.settings)]
+      await syncCollection(
+        client,
+        key,
+        snapshot,
+        previous,
+        'delete'
       );
     }
 
-    await client.query('COMMIT');
+    await syncCollection(
+      client,
+      'leads',
+      snapshot,
+      previous,
+      'delete'
+    );
 
-    persistedSnapshot = clone(snapshot);
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw error;
-  } finally {
-    client.release();
-  }
-}
+    await syncCollection(
+      client,
+      'leads',
+      snapshot,
+      previous,
+      'upsert'
+    );
 
-
-async function writeToDatabase(snapshot) {
-  const client = await pool.connect();
-  const previous = persistedSnapshot || fresh();
-
-  try {
-    await client.query('BEGIN');
-
-    for (const key of [...childTables, ...simpleTables]) {
-      await syncCollection(client, key, snapshot, previous);
+    for (const key of childTables) {
+      await syncCollection(
+        client,
+        key,
+        snapshot,
+        previous,
+        'upsert'
+      );
     }
 
-    await syncCollection(client, 'leads', snapshot, previous);
+    for (const key of simpleTables) {
+      await syncCollection(
+        client,
+        key,
+        snapshot,
+        previous
+      );
+    }
 
     if (
       JSON.stringify(snapshot.settings) !==
@@ -403,6 +400,7 @@ async function updateSettings(settings) {
     );
 
     db.settings = settings;
+
     if (persistedSnapshot) {
       persistedSnapshot.settings = clone(settings);
     }

@@ -1,5 +1,5 @@
 
-const { db, save } = require('./db');
+const { db, save, id } = require('./db');
 const { createLead } = require('./leads');
 const { handleInbound, MAX_DISCOUNT } = require('./agent');
 const { runFollowups } = require('./followups');
@@ -222,6 +222,7 @@ async function runEval() {
   const passedChecks = all.filter((c) => c.pass).length;
 
   const run = {
+    id: id(),
     ranAt: now(),
     durationMs: Date.now() - started,
     scenarios: results,
