@@ -8,7 +8,10 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL?.includes('localhost')
     ? false
-    : { rejectUnauthorized: false }
+    : { rejectUnauthorized: false },
+  connectionTimeoutMillis: 10000,
+  query_timeout: 15000,
+  statement_timeout: 15000
 });
 
 const fresh = () => ({
@@ -42,8 +45,15 @@ const simpleTables = ['reports', 'playbook', 'evalRuns'];
 
 let initialized = false;
 let writeQueue = Promise.resolve();
+let persistedSnapshot = null;
 
 const id = () => crypto.randomUUID();
+
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+function snapshotDb() {
+  return clone(db);
+}
 
 function timestamp(item) {
   const value = item.createdAt ?? item.ts ?? item.at ?? item.ranAt;
@@ -59,9 +69,7 @@ function timestamp(item) {
 
 function enqueueWrite(operation) {
   const task = writeQueue.then(operation);
-
   writeQueue = task.catch(() => {});
-
   return task;
 }
 
@@ -93,99 +101,165 @@ async function init() {
     };
   }
 
+  persistedSnapshot = snapshotDb();
   initialized = true;
 
   console.log('PostgreSQL connected and data loaded');
 }
 
-async function deleteMissing(client, key, snapshot) {
+
+async function syncCollection(client, key, snapshot, previous, phase = 'all') {
   const table = tables[key];
-  const ids = snapshot[key].map((item) => item.id);
+  const oldItems = previous?.[key] || [];
+  const newItems = snapshot[key] || [];
 
-  await client.query(
-    `DELETE FROM ${table} WHERE NOT (id = ANY($1::text[]))`,
-    [ids]
-  );
-}
+  const newIds = new Set(newItems.map((item) => item.id));
+  const oldMap = new Map(oldItems.map((item) => [item.id, item]));
 
-async function writeCollection(client, key, snapshot) {
-  const table = tables[key];
+  // Delete records first when requested.
+  if (phase === 'all' || phase === 'delete') {
+    const removedIds = oldItems
+      .filter((item) => !newIds.has(item.id))
+      .map((item) => item.id);
 
-  for (const item of snapshot[key]) {
-    const createdAt = timestamp(item);
-
-    if (key === 'leads') {
+    if (removedIds.length) {
       await client.query(
-        `INSERT INTO ${table} (id, data, created_at, updated_at)
-         VALUES ($1, $2::jsonb, $3, NOW())
-         ON CONFLICT (id)
-         DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
-        [item.id, JSON.stringify(item), createdAt]
+        `DELETE FROM ${table} WHERE id = ANY($1::text[])`,
+        [removedIds]
       );
-
-      continue;
     }
+  }
 
-    if (childTables.includes(key)) {
-      await client.query(
-        `INSERT INTO ${table} (id, lead_id, data, created_at)
-         VALUES ($1, $2, $3::jsonb, $4)
-         ON CONFLICT (id)
-         DO UPDATE SET lead_id = EXCLUDED.lead_id, data = EXCLUDED.data`,
-        [
-          item.id,
-          item.leadId || null,
-          JSON.stringify(item),
-          createdAt
-        ]
-      );
+  // Insert or update records when requested.
+  if (phase === 'all' || phase === 'upsert') {
+    for (const item of newItems) {
+      const oldItem = oldMap.get(item.id);
 
-      continue;
+      if (oldItem && JSON.stringify(oldItem) === JSON.stringify(item)) {
+        continue;
+      }
+
+      const createdAt = timestamp(item);
+
+      if (key === 'leads') {
+        await client.query(
+          `INSERT INTO ${table} (id, data, created_at, updated_at)
+           VALUES ($1, $2::jsonb, $3, NOW())
+           ON CONFLICT (id)
+           DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+          [item.id, JSON.stringify(item), createdAt]
+        );
+      } else if (childTables.includes(key)) {
+        await client.query(
+          `INSERT INTO ${table} (id, lead_id, data, created_at)
+           VALUES ($1, $2, $3::jsonb, $4)
+           ON CONFLICT (id)
+           DO UPDATE SET lead_id = EXCLUDED.lead_id, data = EXCLUDED.data`,
+          [
+            item.id,
+            item.leadId || null,
+            JSON.stringify(item),
+            createdAt
+          ]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO ${table} (id, data, created_at)
+           VALUES ($1, $2::jsonb, $3)
+           ON CONFLICT (id)
+           DO UPDATE SET data = EXCLUDED.data`,
+          [item.id, JSON.stringify(item), createdAt]
+        );
+      }
     }
-
-    await client.query(
-      `INSERT INTO ${table} (id, data, created_at)
-       VALUES ($1, $2::jsonb, $3)
-       ON CONFLICT (id)
-       DO UPDATE SET data = EXCLUDED.data`,
-      [item.id, JSON.stringify(item), createdAt]
-    );
   }
 }
 
 async function writeToDatabase(snapshot) {
   const client = await pool.connect();
+  const previous = persistedSnapshot || fresh();
+
+  try {
+    await client.query('BEGIN');
+
+    // 1. Delete child records before deleting their parent leads.
+    for (const key of childTables) {
+      await syncCollection(client, key, snapshot, previous, 'delete');
+    }
+
+    // 2. Delete removed leads.
+    await syncCollection(client, 'leads', snapshot, previous, 'delete');
+
+    // 3. Insert/update leads before inserting their child records.
+    await syncCollection(client, 'leads', snapshot, previous, 'upsert');
+
+    // 4. Insert/update messages, events and callbacks.
+    for (const key of childTables) {
+      await syncCollection(client, key, snapshot, previous, 'upsert');
+    }
+
+    // 5. Synchronize independent tables.
+    for (const key of simpleTables) {
+      await syncCollection(client, key, snapshot, previous);
+    }
+
+    // 6. Persist settings only when changed.
+    if (
+      JSON.stringify(snapshot.settings) !==
+      JSON.stringify(previous.settings)
+    ) {
+      await client.query(
+        `INSERT INTO app_settings (id, data)
+         VALUES (1, $1::jsonb)
+         ON CONFLICT (id)
+         DO UPDATE SET data = EXCLUDED.data`,
+        [JSON.stringify(snapshot.settings)]
+      );
+    }
+
+    await client.query('COMMIT');
+
+    persistedSnapshot = clone(snapshot);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+
+async function writeToDatabase(snapshot) {
+  const client = await pool.connect();
+  const previous = persistedSnapshot || fresh();
 
   try {
     await client.query('BEGIN');
 
     for (const key of [...childTables, ...simpleTables]) {
-      await deleteMissing(client, key, snapshot);
+      await syncCollection(client, key, snapshot, previous);
     }
 
-    await deleteMissing(client, 'leads', snapshot);
+    await syncCollection(client, 'leads', snapshot, previous);
 
-    await writeCollection(client, 'leads', snapshot);
-
-    for (const key of childTables) {
-      await writeCollection(client, key, snapshot);
+    if (
+      JSON.stringify(snapshot.settings) !==
+      JSON.stringify(previous.settings)
+    ) {
+      await client.query(
+        `INSERT INTO app_settings (id, data)
+         VALUES (1, $1::jsonb)
+         ON CONFLICT (id)
+         DO UPDATE SET data = EXCLUDED.data`,
+        [JSON.stringify(snapshot.settings)]
+      );
     }
-
-    for (const key of simpleTables) {
-      await writeCollection(client, key, snapshot);
-    }
-
-    await client.query(
-      `INSERT INTO app_settings (id, data)
-       VALUES (1, $1::jsonb)
-       ON CONFLICT (id)
-       DO UPDATE SET data = EXCLUDED.data`,
-      [JSON.stringify(snapshot.settings)]
-    );
 
     await client.query('COMMIT');
+
+    persistedSnapshot = clone(snapshot);
   } catch (error) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     throw error;
   } finally {
     client.release();
@@ -194,7 +268,7 @@ async function writeToDatabase(snapshot) {
 
 function save() {
   return enqueueWrite(() => {
-    const snapshot = JSON.parse(JSON.stringify(db));
+    const snapshot = snapshotDb();
     return writeToDatabase(snapshot);
   });
 }
@@ -226,8 +300,9 @@ function reset() {
       await client.query('COMMIT');
 
       Object.assign(db, empty);
+      persistedSnapshot = clone(empty);
     } catch (error) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw error;
     } finally {
       client.release();
@@ -268,11 +343,7 @@ async function saveItem(table, item) {
            DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
           [item.id, JSON.stringify(item), timestamp(item)]
         );
-
-        return;
-      }
-
-      if (childTables.includes(table)) {
+      } else if (childTables.includes(table)) {
         await client.query(
           `INSERT INTO ${table} (id, lead_id, data, created_at)
            VALUES ($1, $2, $3::jsonb, $4)
@@ -285,17 +356,15 @@ async function saveItem(table, item) {
             timestamp(item)
           ]
         );
-
-        return;
+      } else {
+        await client.query(
+          `INSERT INTO ${table} (id, data, created_at)
+           VALUES ($1, $2::jsonb, $3)
+           ON CONFLICT (id)
+           DO UPDATE SET data = EXCLUDED.data`,
+          [item.id, JSON.stringify(item), timestamp(item)]
+        );
       }
-
-      await client.query(
-        `INSERT INTO ${table} (id, data, created_at)
-         VALUES ($1, $2::jsonb, $3)
-         ON CONFLICT (id)
-         DO UPDATE SET data = EXCLUDED.data`,
-        [item.id, JSON.stringify(item), timestamp(item)]
-      );
     } finally {
       client.release();
     }
@@ -334,6 +403,9 @@ async function updateSettings(settings) {
     );
 
     db.settings = settings;
+    if (persistedSnapshot) {
+      persistedSnapshot.settings = clone(settings);
+    }
   });
 }
 

@@ -22,6 +22,25 @@ const origins = (process.env.CORS_ORIGIN || '*')
 
 app.use(cors({ origin: origins.includes('*') ? true : origins }));
 app.use(express.json({ limit: '200kb' }));
+app.use((req, res, next) => {
+  const start = Date.now();
+
+  console.log(`--> ${req.method} ${req.originalUrl}`);
+
+  res.on('finish', () => {
+    console.log(
+      `<-- ${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - start}ms`
+    );
+  });
+
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      console.log(`!! Connection closed: ${req.method} ${req.originalUrl}`);
+    }
+  });
+
+  next();
+});
 
 const wrap = (fn) => (req, res) =>
   Promise.resolve(fn(req, res)).catch((e) => {
