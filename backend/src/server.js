@@ -20,8 +20,12 @@ const origins = (process.env.CORS_ORIGIN || '*')
   .split(',')
   .map((s) => s.trim());
 
-app.use(cors({ origin: origins.includes('*') ? true : origins }));
+app.use(cors({
+  origin: origins.includes('*') ? true : origins
+}));
+
 app.use(express.json({ limit: '200kb' }));
+
 app.use((req, res, next) => {
   const start = Date.now();
 
@@ -40,6 +44,24 @@ app.use((req, res, next) => {
   });
 
   next();
+});
+
+let initialization;
+
+app.use(async (req, res, next) => {
+  try {
+    if (!initialization) {
+      initialization = init().catch((error) => {
+        initialization = null;
+        throw error;
+      });
+    }
+
+    await initialization;
+    next();
+  } catch (error) {
+    next(error);
+  }
 });
 
 const wrap = (fn) => (req, res) =>
@@ -291,7 +313,6 @@ app.get('/api/reports/:id/markdown', wrap((req, res) => {
 }));
 
 let evalRunning = false;
-let reportRunning = false;
 
 app.post('/api/eval/run', wrap(async (_, res) => {
   if (evalRunning) {
@@ -332,14 +353,10 @@ async function startServer() {
   const REPORT_HOUR = Number(process.env.REPORT_HOUR_IST || 18);
 
   setInterval(async () => {
-    if (reportRunning) return;
-
     if (
       istHour() >= REPORT_HOUR &&
       !db.reports.some((r) => r.date === istDate() && r.scheduled)
     ) {
-      reportRunning = true;
-
       try {
         const r = await reports.generate();
         r.scheduled = true;
@@ -347,8 +364,6 @@ async function startServer() {
         console.log('Daily report generated', r.date);
       } catch (e) {
         console.error('report job', e.message);
-      } finally {
-        reportRunning = false;
       }
     }
   }, 5 * 60 * 1000);
@@ -364,7 +379,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((error) => {
-  console.error('Failed to start EduNova API:', error);
-  process.exit(1);
-});
+if (require.main === module && !process.env.VERCEL) {
+  startServer().catch((error) => {
+    console.error('Failed to start EduNova API:', error);
+    process.exit(1);
+  });
+}
+
+module.exports = app;

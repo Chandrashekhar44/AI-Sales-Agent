@@ -2,6 +2,7 @@
 {
   "name": "edunova-sales-agent-backend",
   "version": "1.0.0",
+  "private": true,
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
@@ -9,7 +10,7 @@
     "test": "node src/eval.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "dependencies": {
     "cors": "^2.8.5",
